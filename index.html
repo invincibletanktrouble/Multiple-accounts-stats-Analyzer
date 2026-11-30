@@ -64,6 +64,12 @@
       <button id="fetchBtn" onclick="startAggregation()" class="bg-red-600 hover:bg-red-700 text-white font-semibold text-xs px-5 py-2.5 rounded-lg flex items-center gap-2 transition disabled:opacity-50">
         <i class="fa-solid fa-play"></i> <span id="btn_calc">Calculate & Fetch All Stats</span>
       </button>
+
+      <!-- Single Retry All Missing Button -->
+      <button id="retryAllBtn" onclick="retryAllMissing()" class="hidden bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs px-4 py-2.5 rounded-lg flex items-center gap-2 transition disabled:opacity-50">
+        <i class="fa-solid fa-arrows-rotate"></i> <span id="btn_retry_all">Retry All Missing (0)</span>
+      </button>
+
       <div id="statusText" class="text-xs text-slate-400">Ready</div>
     </div>
 
@@ -204,6 +210,9 @@
         clear_btn: "Clear list",
         placeholder: "Paste or type player usernames here (one per line)...",
         calc_btn: "Calculate & Fetch All Stats",
+        retry_all_btn: "Retry All Missing",
+        retrying_missing: "Retrying missing",
+        retry_completed: "Finished retrying missing accounts!",
         ready: "Ready",
         card_kills: "Total Kills",
         card_deaths: "Total Deaths",
@@ -260,6 +269,9 @@
         clear_btn: "清空输入",
         placeholder: "在此输入或粘贴玩家账号用户名（每行一个）...",
         calc_btn: "开始获取并计算全部战绩",
+        retry_all_btn: "一键重试全部未找到",
+        retrying_missing: "正在批量重试",
+        retry_completed: "未找到账号批量重试完成！",
         ready: "就绪",
         card_kills: "总击杀数",
         card_deaths: "总阵亡数",
@@ -308,6 +320,19 @@
       }
     };
 
+    function updateRetryAllButton() {
+      const t = translations[currentLang];
+      const missingCount = parsedResults.filter(r => r && !r.found).length;
+      const btn = document.getElementById("retryAllBtn");
+      const label = document.getElementById("btn_retry_all");
+      if (missingCount > 0) {
+        btn.classList.remove("hidden");
+        label.innerText = `${t.retry_all_btn} (${missingCount})`;
+      } else {
+        btn.classList.add("hidden");
+      }
+    }
+
     function setLanguage(lang) {
       currentLang = lang;
       const t = translations[lang];
@@ -355,6 +380,8 @@
 
       document.getElementById("txt_footer_title").innerText = t.footer_title;
       document.getElementById("txt_footer_dev").innerText = t.footer_dev;
+
+      updateRetryAllButton();
 
       const statusEl = document.getElementById("statusText");
       if (statusEl.innerText === "Ready" || statusEl.innerText === "就绪") {
@@ -430,7 +457,6 @@
     }
 
     async function fetchSingleCandidate(cand) {
-      // Query IronVault directly first (fast, no CORS proxy overhead), fallback to RPC if needed
       const iv = await queryIronVault(cand);
       if (iv) return iv;
       return await queryTankTroubleRPC(cand);
@@ -440,11 +466,9 @@
       const u = rawUsername.trim();
       if (!u) return null;
 
-      // Primary exact lookup first
       const primary = await fetchSingleCandidate(u);
       if (primary) return primary;
 
-      // Only try alternate spacing/underscore formats if exact name wasn't found
       const alts = new Set();
       if (u.includes("_")) alts.add(u.replace(/_/g, " "));
       const spaced = u.replace(/([a-z])([A-Z])/g, '$1 $2');
@@ -508,10 +532,50 @@
       });
     }
 
+    function buildParsedRow(originalIndex, username, data) {
+      let rowData = {
+        originalIndex,
+        user: username,
+        found: false,
+        kills: 0,
+        deaths: 0,
+        victories: 0,
+        defeats: 0,
+        rounds: 0,
+        suicides: 0,
+        level: 1,
+        kd: "0.00",
+        winRate: "0.0%"
+      };
+
+      if (data && (data.kills !== undefined || data.deaths !== undefined || data.victories !== undefined)) {
+        rowData.found = true;
+        rowData.kills = cleanNum(data.kills);
+        rowData.deaths = cleanNum(data.deaths);
+        rowData.victories = cleanNum(data.victories);
+        rowData.suicides = cleanNum(data.suicides);
+        rowData.level = getLevelFromXP(data.xp);
+        rowData.rounds = rowData.deaths + rowData.victories;
+
+        rowData.defeats = Math.max(0, rowData.deaths - rowData.suicides);
+        if (rowData.defeats === 0 && rowData.deaths > 0) {
+          rowData.defeats = rowData.deaths;
+        }
+
+        rowData.kd = rowData.deaths > 0 ? (rowData.kills / rowData.deaths).toFixed(2) : String(rowData.kills);
+        const totalGames = rowData.victories + rowData.defeats;
+        rowData.winRate = totalGames > 0 ? ((rowData.victories / totalGames) * 100).toFixed(1) + "%" : "0.0%";
+      }
+
+      return rowData;
+    }
+
     function renderTable() {
       const t = translations[currentLang];
       const tableBody = document.getElementById("tableBody");
       const validList = parsedResults.filter(Boolean);
+
+      updateRetryAllButton();
 
       if (!validList.length) {
         tableBody.innerHTML = `<tr><td id="empty_row_text" colspan="11" class="p-5 text-center text-slate-500 font-sans">${t.no_data}</td></tr>`;
@@ -573,7 +637,7 @@
             <td class="p-3 text-slate-500 font-sans">${idx + 1}</td>
             <td class="p-3 font-semibold text-slate-400 flex items-center gap-2">
               <span>${rowData.user}</span>
-              <button onclick="retrySingleAccount('${rowData.user.replace(/'/g, "\'")}')" title="Retry" class="retry-btn text-slate-500 hover:text-red-400 text-xs p-1">
+              <button onclick="retrySingleAccount('${rowData.user.replace(/'/g, "\\'")}')" title="Retry" class="retry-btn text-slate-500 hover:text-red-400 text-xs p-1">
                 <i class="fa-solid fa-arrows-rotate"></i>
               </button>
             </td>
@@ -622,39 +686,59 @@
 
       const index = parsedResults.findIndex(r => r && r.user === username);
       if (index !== -1) {
-        if (data && (data.kills !== undefined || data.deaths !== undefined || data.victories !== undefined)) {
-          let updatedRow = {
-            originalIndex: parsedResults[index].originalIndex,
-            user: username,
-            found: true,
-            kills: cleanNum(data.kills),
-            deaths: cleanNum(data.deaths),
-            victories: cleanNum(data.victories),
-            suicides: cleanNum(data.suicides),
-            level: getLevelFromXP(data.xp),
-            rounds: 0,
-            kd: "0.00",
-            winRate: "0.0%"
-          };
-
-          updatedRow.rounds = updatedRow.deaths + updatedRow.victories;
-          updatedRow.defeats = Math.max(0, updatedRow.deaths - updatedRow.suicides);
-          if (updatedRow.defeats === 0 && updatedRow.deaths > 0) {
-            updatedRow.defeats = updatedRow.deaths;
-          }
-
-          updatedRow.kd = updatedRow.deaths > 0 ? (updatedRow.kills / updatedRow.deaths).toFixed(2) : String(updatedRow.kills);
-          const totalGames = updatedRow.victories + updatedRow.defeats;
-          updatedRow.winRate = totalGames > 0 ? ((updatedRow.victories / totalGames) * 100).toFixed(1) + "%" : "0.0%";
-
-          parsedResults[index] = updatedRow;
-          statusText.innerText = `${t.updated} ${username}!`;
-        } else {
-          statusText.innerText = `${username} ${t.still_not_found}`;
-        }
+        const updatedRow = buildParsedRow(parsedResults[index].originalIndex, username, data);
+        parsedResults[index] = updatedRow;
+        statusText.innerText = updatedRow.found ? `${t.updated} ${username}!` : `${username} ${t.still_not_found}`;
         updateCards();
         renderTable();
       }
+    }
+
+    async function retryAllMissing() {
+      const t = translations[currentLang];
+      const missingIndices = parsedResults
+        .map((r, idx) => (r && !r.found ? idx : -1))
+        .filter(idx => idx !== -1);
+
+      if (missingIndices.length === 0) return;
+
+      const fetchBtn = document.getElementById("fetchBtn");
+      const retryAllBtn = document.getElementById("retryAllBtn");
+      const statusText = document.getElementById("statusText");
+      const progressBar = document.getElementById("progressBar");
+
+      fetchBtn.disabled = true;
+      retryAllBtn.disabled = true;
+      progressBar.style.width = "0%";
+
+      let done = 0;
+      const total = missingIndices.length;
+      const CONCURRENCY = 5;
+      let cursor = 0;
+
+      const workers = Array.from({ length: Math.min(CONCURRENCY, total) }, async () => {
+        while (cursor < total) {
+          const targetIdx = missingIndices[cursor++];
+          const username = parsedResults[targetIdx].user;
+
+          statusText.innerText = `${t.retrying_missing} (${done}/${total}): ${username}...`;
+          const data = await fetchAccountDirect(username);
+
+          parsedResults[targetIdx] = buildParsedRow(parsedResults[targetIdx].originalIndex, username, data);
+          done++;
+          progressBar.style.width = `${Math.round((done / total) * 100)}%`;
+          statusText.innerText = `${t.retrying_missing} (${done}/${total})...`;
+          updateCards();
+          renderTable();
+        }
+      });
+
+      await Promise.all(workers);
+
+      statusText.innerText = t.retry_completed;
+      fetchBtn.disabled = false;
+      retryAllBtn.disabled = false;
+      updateRetryAllButton();
     }
 
     async function startAggregation() {
@@ -666,10 +750,13 @@
       if (lines.length === 0) return alert(t.alert_no_users);
 
       const fetchBtn = document.getElementById("fetchBtn");
+      const retryAllBtn = document.getElementById("retryAllBtn");
       const statusText = document.getElementById("statusText");
       const progressBar = document.getElementById("progressBar");
 
       fetchBtn.disabled = true;
+      retryAllBtn.disabled = true;
+      retryAllBtn.classList.add("hidden");
       parsedResults = new Array(lines.length);
       let completedCount = 0;
       const CONCURRENCY = 5;
@@ -679,43 +766,8 @@
         statusText.innerText = `${t.querying} (${completedCount}/${lines.length}): ${username}...`;
 
         const data = await fetchAccountDirect(username);
+        parsedResults[i] = buildParsedRow(i, username, data);
 
-        let rowData = {
-          originalIndex: i,
-          user: username,
-          found: false,
-          kills: 0,
-          deaths: 0,
-          victories: 0,
-          defeats: 0,
-          rounds: 0,
-          suicides: 0,
-          level: 1,
-          kd: "0.00",
-          winRate: "0.0%"
-        };
-
-        if (data && (data.kills !== undefined || data.deaths !== undefined || data.victories !== undefined)) {
-          rowData.found = true;
-          rowData.kills = cleanNum(data.kills);
-          rowData.deaths = cleanNum(data.deaths);
-          rowData.victories = cleanNum(data.victories);
-          rowData.suicides = cleanNum(data.suicides);
-          rowData.level = getLevelFromXP(data.xp);
-          rowData.rounds = rowData.deaths + rowData.victories;
-
-          rowData.defeats = Math.max(0, rowData.deaths - rowData.suicides);
-          if (rowData.defeats === 0 && rowData.deaths > 0) {
-            rowData.defeats = rowData.deaths;
-          }
-
-          rowData.kd = rowData.deaths > 0 ? (rowData.kills / rowData.deaths).toFixed(2) : String(rowData.kills);
-
-          const totalGames = rowData.victories + rowData.defeats;
-          rowData.winRate = totalGames > 0 ? ((rowData.victories / totalGames) * 100).toFixed(1) + "%" : "0.0%";
-        }
-
-        parsedResults[i] = rowData;
         completedCount++;
         progressBar.style.width = `${Math.round((completedCount / lines.length) * 100)}%`;
         statusText.innerText = `${t.querying} (${completedCount}/${lines.length})...`;
@@ -723,7 +775,6 @@
         renderTable();
       }
 
-      // Process 5 accounts concurrently for ~5x faster speed
       let nextIdx = 0;
       const workers = Array.from({ length: Math.min(CONCURRENCY, lines.length) }, async () => {
         while (nextIdx < lines.length) {
@@ -735,6 +786,8 @@
 
       statusText.innerText = t.completed;
       fetchBtn.disabled = false;
+      retryAllBtn.disabled = false;
+      updateRetryAllButton();
       updateSortIcons();
     }
 
