@@ -126,7 +126,7 @@
         <option value="kd_asc">K/D: Low → High</option>
         <option value="victories_desc">Wins: High → Low</option>
         <option value="rounds_desc">Total Rounds: High → Low</option>
-        <option value="winrate_desc">Win Rate: High → Low</option>
+        <option value="winRate_desc">Win Rate: High → Low</option>
         <option value="level_desc">Level: High → Low</option>
         <option value="user_asc">Name: A → Z</option>
       </select>
@@ -199,6 +199,13 @@
     let sortDirection = "desc";
     let isOriginalOrder = false;
 
+    const TT_AJAX_URL = "https://tanktrouble.com/ajax/";
+    const TT_PROXIES = [
+      (url) => "https://corsproxy.io/?url=" + encodeURIComponent(url),
+      (url) => "https://api.allorigins.win/raw?url=" + encodeURIComponent(url),
+      (url) => "https://thingproxy.freeboard.io/fetch/" + url
+    ];
+
     const translations = {
       en: {
         title: "Multiple Account",
@@ -254,7 +261,7 @@
           kd_asc: "K/D: Low → High",
           victories_desc: "Wins: High → Low",
           rounds_desc: "Total Rounds: High → Low",
-          winrate_desc: "Win Rate: High → Low",
+          winRate_desc: "Win Rate: High → Low",
           level_desc: "Level: High → Low",
           user_asc: "Name: A → Z"
         }
@@ -313,7 +320,7 @@
           kd_asc: "K/D: 低 → 高",
           victories_desc: "胜场: 高 → 低",
           rounds_desc: "总回合数: 高 → 低",
-          winrate_desc: "胜率: 高 → 低",
+          winRate_desc: "胜率: 高 → 低",
           level_desc: "等级: 高 → 低",
           user_asc: "用户名: A → Z"
         }
@@ -418,22 +425,6 @@
       return 1;
     }
 
-    async function queryIronVault(username) {
-      try {
-        const res = await fetch("https://ironvault.vercel.app/api/getProfileByUsername", {
-          method: "POST",
-          headers: { "Content-Type": "text/plain;charset=UTF-8" },
-          body: username,
-          signal: AbortSignal.timeout(4000)
-        });
-        if (res.ok) {
-          const json = await res.json();
-          if (json && json.result && json.data) return json.data;
-        }
-      } catch (err) {}
-      return null;
-    }
-
     async function queryTankTroubleRPC(username) {
       const rpcPayload = {
         jsonrpc: "2.0",
@@ -441,24 +432,27 @@
         id: 1,
         params: [username]
       };
-      try {
-        const res = await fetch("https://corsproxy.io/?url=" + encodeURIComponent("https://tanktrouble.com/ajax/"), {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(rpcPayload),
-          signal: AbortSignal.timeout(3500)
-        });
-        if (res.ok) {
+
+      for (const wrap of TT_PROXIES) {
+        try {
+          const res = await fetch(wrap(TT_AJAX_URL), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(rpcPayload),
+            signal: AbortSignal.timeout(4500)
+          });
+          if (!res.ok) continue;
           const json = await res.json();
-          if (json && json.result && json.result.data) return json.result.data;
-        }
-      } catch (err) {}
+          const data = json?.result?.data ?? json?.result;
+          if (data && (data.kills !== undefined || data.deaths !== undefined || data.victories !== undefined)) {
+            return data;
+          }
+        } catch (_) {}
+      }
       return null;
     }
 
     async function fetchSingleCandidate(cand) {
-      const iv = await queryIronVault(cand);
-      if (iv) return iv;
       return await queryTankTroubleRPC(cand);
     }
 
@@ -593,8 +587,8 @@
           let valB = b[sortColumn];
 
           if (sortColumn === 'user') {
-            return sortDirection === 'asc' 
-              ? String(valA).localeCompare(String(valB)) 
+            return sortDirection === 'asc'
+              ? String(valA).localeCompare(String(valB))
               : String(valB).localeCompare(String(valA));
           }
 
@@ -671,7 +665,7 @@
       document.getElementById("totalVictories").innerText = totals.victories.toLocaleString();
       document.getElementById("totalDefeats").innerText = totals.defeats.toLocaleString();
       document.getElementById("totalRounds").innerText = totals.rounds.toLocaleString();
-      
+
       const combinedGames = totals.victories + totals.defeats;
       document.getElementById("overallWinRate").innerText = combinedGames > 0 ? ((totals.victories / combinedGames) * 100).toFixed(1) + "%" : "0.0%";
       document.getElementById("overallKD").innerText = totals.deaths > 0 ? (totals.kills / totals.deaths).toFixed(2) : String(totals.kills);
@@ -694,6 +688,16 @@
       }
     }
 
+    async function runBatched(items, batchSize, worker) {
+      for (let i = 0; i < items.length; i += batchSize) {
+        const batch = items.slice(i, i + batchSize);
+        await Promise.all(batch.map(worker));
+        if (i + batchSize < items.length) {
+          await new Promise(r => setTimeout(r, 150));
+        }
+      }
+    }
+
     async function retryAllMissing() {
       const t = translations[currentLang];
       const missingIndices = parsedResults
@@ -712,42 +716,31 @@
       progressBar.style.width = "0%";
 
       let done = 0;
-      const total = missingIndices.length;
-      const CONCURRENCY = 5;
-      let cursor = 0;
-
-      const workers = Array.from({ length: Math.min(CONCURRENCY, total) }, async () => {
-        while (cursor < total) {
-          const targetIdx = missingIndices[cursor++];
-          const username = parsedResults[targetIdx].user;
-
-          statusText.innerText = `${t.retrying_missing} (${done}/${total}): ${username}...`;
-          const data = await fetchAccountDirect(username);
-
-          parsedResults[targetIdx] = buildParsedRow(parsedResults[targetIdx].originalIndex, username, data);
-          done++;
-          progressBar.style.width = `${Math.round((done / total) * 100)}%`;
-          statusText.innerText = `${t.retrying_missing} (${done}/${total})...`;
-          updateCards();
-          renderTable();
-        }
+      await runBatched(missingIndices, 4, async (idx) => {
+        const row = parsedResults[idx];
+        statusText.innerText = `${t.retrying_missing} (${done + 1}/${missingIndices.length}): ${row.user}...`;
+        const data = await fetchAccountDirect(row.user);
+        parsedResults[idx] = buildParsedRow(row.originalIndex, row.user, data);
+        done++;
+        progressBar.style.width = `${Math.round((done / missingIndices.length) * 100)}%`;
+        updateCards();
+        renderTable();
       });
-
-      await Promise.all(workers);
 
       statusText.innerText = t.retry_completed;
       fetchBtn.disabled = false;
       retryAllBtn.disabled = false;
-      updateRetryAllButton();
     }
 
     async function startAggregation() {
       const t = translations[currentLang];
-      const lines = document.getElementById("accountsInput").value.split("\n")
-        .map(x => x.trim())
-        .filter(x => x.length > 0);
+      const raw = document.getElementById("accountsInput").value;
+      const usernames = [...new Set(raw.split(/\r?\n/).map(u => u.trim()).filter(Boolean))];
 
-      if (lines.length === 0) return alert(t.alert_no_users);
+      if (!usernames.length) {
+        alert(t.alert_no_users);
+        return;
+      }
 
       const fetchBtn = document.getElementById("fetchBtn");
       const retryAllBtn = document.getElementById("retryAllBtn");
@@ -756,64 +749,53 @@
 
       fetchBtn.disabled = true;
       retryAllBtn.disabled = true;
-      retryAllBtn.classList.add("hidden");
-      parsedResults = new Array(lines.length);
-      let completedCount = 0;
-      const CONCURRENCY = 5;
+      parsedResults = new Array(usernames.length);
+      progressBar.style.width = "0%";
+      updateCards();
+      renderTable();
 
-      async function processAccount(i) {
-        const username = lines[i];
-        statusText.innerText = `${t.querying} (${completedCount}/${lines.length}): ${username}...`;
-
-        const data = await fetchAccountDirect(username);
-        parsedResults[i] = buildParsedRow(i, username, data);
-
-        completedCount++;
-        progressBar.style.width = `${Math.round((completedCount / lines.length) * 100)}%`;
-        statusText.innerText = `${t.querying} (${completedCount}/${lines.length})...`;
+      let done = 0;
+      await runBatched(usernames.map((user, idx) => ({ user, idx })), 4, async ({ user, idx }) => {
+        statusText.innerText = `${t.querying} (${done + 1}/${usernames.length}): ${user}...`;
+        const data = await fetchAccountDirect(user);
+        parsedResults[idx] = buildParsedRow(idx, user, data);
+        done++;
+        progressBar.style.width = `${Math.round((done / usernames.length) * 100)}%`;
         updateCards();
         renderTable();
-      }
-
-      let nextIdx = 0;
-      const workers = Array.from({ length: Math.min(CONCURRENCY, lines.length) }, async () => {
-        while (nextIdx < lines.length) {
-          const currentIdx = nextIdx++;
-          await processAccount(currentIdx);
-        }
       });
-      await Promise.all(workers);
 
       statusText.innerText = t.completed;
       fetchBtn.disabled = false;
       retryAllBtn.disabled = false;
-      updateRetryAllButton();
-      updateSortIcons();
     }
 
     function exportCSV() {
       const t = translations[currentLang];
-      const validList = parsedResults.filter(Boolean);
-      if (!validList.length) return alert(t.alert_no_export);
-      let csv = currentLang === "zh"
-        ? "排名,玩家用户名,状态,击杀,阵亡,K/D,胜场,败场,总回合数,胜率,自杀,等级\n"
-        : "Rank,User,Status,Kills,Deaths,K/D,Victories,Defeats,TotalRounds,WinRate,Suicides,Level\n";
+      const valid = parsedResults.filter(Boolean);
+      if (!valid.length) {
+        alert(t.alert_no_export);
+        return;
+      }
 
-      validList.forEach((r, idx) => {
-        if (r.found) {
-          const status = currentLang === "zh" ? "正常" : "Found";
-          csv += `${idx + 1},"${r.user}","${status}",${r.kills},${r.deaths},${r.kd},${r.victories},${r.defeats},${r.rounds},"${r.winRate}",${r.suicides},${r.level}\n`;
-        } else {
-          const status = currentLang === "zh" ? "未找到" : "Not Found";
-          csv += `${idx + 1},"${r.user}","${status}",0,0,0,0,0,0,0%,0,0\n`;
-        }
-      });
-      const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8;" });
+      const headers = ["Player", "Found", "Kills", "Deaths", "K/D", "Victories", "Defeats", "Rounds", "Win %", "Suicides", "Level"];
+      const rows = valid.map(r => [
+        `"${String(r.user).replace(/"/g, '""')}"`,
+        r.found ? "Yes" : "No",
+        r.kills, r.deaths, r.kd, r.victories, r.defeats, r.rounds, r.winRate, r.suicides, r.level
+      ].join(","));
+
+      const csv = [headers.join(","), ...rows].join("\n");
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = currentLang === "zh" ? "tanktrouble_多账号战绩统计汇总.csv" : "multiple_accounts_stats_summary.csv";
+      a.href = url;
+      a.download = "tanktrouble_multi_account_stats.csv";
       a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
     }
+
+    updateSortIcons();
   </script>
 </body>
 </html>
