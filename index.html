@@ -59,7 +59,7 @@
       <button onclick="clearList()" id="btn_clear" class="text-xs text-slate-500 hover:text-slate-300">Clear list</button>
     </div>
     <textarea id="accountsInput" rows="6" class="w-full bg-[#0a0d14] border border-slate-800 rounded-lg p-3 text-xs text-slate-200 focus:outline-none focus:border-red-500 font-mono resize-y" placeholder="Paste or type player usernames here (one per line)..."></textarea>
-    
+
     <div class="mt-3 flex flex-wrap items-center gap-3">
       <button id="fetchBtn" onclick="startAggregation()" class="bg-red-600 hover:bg-red-700 text-white font-semibold text-xs px-5 py-2.5 rounded-lg flex items-center gap-2 transition disabled:opacity-50">
         <i class="fa-solid fa-play"></i> <span id="btn_calc">Calculate & Fetch All Stats</span>
@@ -193,18 +193,15 @@
   </footer>
 
   <script>
+    const WORKER_URL = "https://tt-stats-proxy.invincibletanktrouble.workers.dev";
+    const BATCH_SIZE = 4;
+    const BATCH_DELAY_MS = 150;
+
     let currentLang = "en";
     let parsedResults = [];
     let sortColumn = "kills";
     let sortDirection = "desc";
     let isOriginalOrder = false;
-
-    const TT_AJAX_URL = "https://tanktrouble.com/ajax/";
-    const TT_PROXIES = [
-      (url) => "https://corsproxy.io/?url=" + encodeURIComponent(url),
-      (url) => "https://api.allorigins.win/raw?url=" + encodeURIComponent(url),
-      (url) => "https://thingproxy.freeboard.io/fetch/" + url
-    ];
 
     const translations = {
       en: {
@@ -219,7 +216,7 @@
         calc_btn: "Calculate & Fetch All Stats",
         retry_all_btn: "Retry All Missing",
         retrying_missing: "Retrying missing",
-        retry_completed: "Finished retrying missing accounts!",
+        retry_completed: "Finished retrying!",
         ready: "Ready",
         card_kills: "Total Kills",
         card_deaths: "Total Deaths",
@@ -242,6 +239,8 @@
         th_level: "Level",
         no_data: "No data loaded yet. Enter usernames above and click calculate.",
         not_found: "Not Found",
+        fetch_error: "Fetch Error",
+        retry_title: "Retry",
         footer_title: "Multiple Account Stats Analyzer",
         footer_dev: "Made by",
         alert_no_users: "Please enter at least one account username.",
@@ -250,7 +249,11 @@
         retrying: "Retrying",
         updated: "Updated",
         still_not_found: "still not found.",
-        completed: "Completed all accounts!",
+        error_word: "error",
+        found_word: "found",
+        not_found_word: "not found",
+        errors_word: "errors",
+        completed: "Completed",
         lvl_prefix: "Lvl",
         sort_opts: {
           original: "Original Order (As Entered)",
@@ -278,7 +281,7 @@
         calc_btn: "开始获取并计算全部战绩",
         retry_all_btn: "一键重试全部未找到",
         retrying_missing: "正在批量重试",
-        retry_completed: "未找到账号批量重试完成！",
+        retry_completed: "批量重试完成！",
         ready: "就绪",
         card_kills: "总击杀数",
         card_deaths: "总阵亡数",
@@ -301,6 +304,8 @@
         th_level: "等级",
         no_data: "暂无数据。请在上方输入用户名并点击计算。",
         not_found: "未找到账号",
+        fetch_error: "请求失败",
+        retry_title: "重试",
         footer_title: "多账号战绩聚合分析器",
         footer_dev: "开发者",
         alert_no_users: "请至少输入一个玩家用户名。",
@@ -309,7 +314,11 @@
         retrying: "正在重试",
         updated: "已更新",
         still_not_found: "仍然未找到。",
-        completed: "所有账号查询完毕！",
+        error_word: "失败",
+        found_word: "成功",
+        not_found_word: "未找到",
+        errors_word: "错误",
+        completed: "查询完毕",
         lvl_prefix: "等级",
         sort_opts: {
           original: "原始输入顺序",
@@ -326,6 +335,25 @@
         }
       }
     };
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, ch => ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;"
+      }[ch]));
+    }
+
+    function formatSummaryCounts(prefix) {
+      const t = translations[currentLang];
+      const valid = parsedResults.filter(Boolean);
+      const found = valid.filter(r => r.status === "found").length;
+      const notFound = valid.filter(r => r.status === "not_found").length;
+      const errors = valid.filter(r => r.status === "error").length;
+      return `${prefix} — ${found} ${t.found_word}, ${notFound} ${t.not_found_word}, ${errors} ${t.errors_word}`;
+    }
 
     function updateRetryAllButton() {
       const t = translations[currentLang];
@@ -425,58 +453,75 @@
       return 1;
     }
 
-    async function queryTankTroubleRPC(username) {
-      const rpcPayload = {
-        jsonrpc: "2.0",
-        method: "tanktrouble.getPlayerDetails",
-        id: 1,
-        params: [username]
-      };
+    async function queryWorker(username, nocache = false) {
+      const baseUrl = WORKER_URL.trim().replace(/\/+$/, "");
+      const url = `${baseUrl}/?username=${encodeURIComponent(username)}${nocache ? "&nocache=1" : ""}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 9000);
 
-      for (const wrap of TT_PROXIES) {
-        try {
-          const res = await fetch(wrap(TT_AJAX_URL), {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(rpcPayload),
-            signal: AbortSignal.timeout(4500)
-          });
-          if (!res.ok) continue;
-          const json = await res.json();
-          const data = json?.result?.data ?? json?.result;
-          if (data && (data.kills !== undefined || data.deaths !== undefined || data.victories !== undefined)) {
-            return data;
-          }
-        } catch (_) {}
+      try {
+        const res = await fetch(url, {
+          method: "GET",
+          signal: controller.signal
+        });
+
+        const json = await res.json().catch(() => null);
+        if (!res.ok) {
+          return {
+            status: "error",
+            data: null,
+            errorMsg: json?.error || `HTTP ${res.status}`
+          };
+        }
+
+        if (json?.result?.result === true && json?.result?.data) {
+          return { status: "found", data: json.result.data, errorMsg: "" };
+        }
+
+        if (json?.result?.result === false) {
+          return { status: "not_found", data: null, errorMsg: json?.result?.message || "" };
+        }
+
+        return {
+          status: "error",
+          data: null,
+          errorMsg: json?.error || "Unexpected response format"
+        };
+      } catch (err) {
+        return {
+          status: "error",
+          data: null,
+          errorMsg: err?.name === "AbortError" ? "Timeout" : "Network / CORS error"
+        };
+      } finally {
+        clearTimeout(timer);
       }
-      return null;
     }
 
-    async function fetchSingleCandidate(cand) {
-      return await queryTankTroubleRPC(cand);
-    }
-
-    async function fetchAccountDirect(rawUsername) {
+    async function fetchAccountDirect(rawUsername, nocache = false) {
       const u = rawUsername.trim();
-      if (!u) return null;
+      if (!u) return { status: "not_found", data: null, errorMsg: "" };
 
-      const primary = await fetchSingleCandidate(u);
-      if (primary) return primary;
+      const primary = await queryWorker(u, nocache);
+      if (primary.status === "found" || primary.status === "error") {
+        return primary;
+      }
 
       const alts = new Set();
       if (u.includes("_")) alts.add(u.replace(/_/g, " "));
-      const spaced = u.replace(/([a-z])([A-Z])/g, '$1 $2');
+      const spaced = u.replace(/([a-z])([A-Z])/g, "$1 $2");
       if (spaced !== u) alts.add(spaced);
-      const joined = u.replace(/\s+/g, '');
+      const joined = u.replace(/\s+/g, "");
       if (joined !== u) alts.add(joined);
 
-      if (alts.size > 0) {
-        try {
-          const results = await Promise.all([...alts].map(c => fetchSingleCandidate(c)));
-          return results.find(r => r !== null) || null;
-        } catch (_) {}
+      for (const alt of alts) {
+        const res = await queryWorker(alt, nocache);
+        if (res.status === "found" || res.status === "error") {
+          return res;
+        }
       }
-      return null;
+
+      return primary;
     }
 
     function applyDropdownSort(mode) {
@@ -495,10 +540,10 @@
     function toggleColumnSort(col) {
       isOriginalOrder = false;
       if (sortColumn === col) {
-        sortDirection = (sortDirection === "desc") ? "asc" : "desc";
+        sortDirection = sortDirection === "desc" ? "asc" : "desc";
       } else {
         sortColumn = col;
-        sortDirection = (col === "user") ? "asc" : "desc";
+        sortDirection = col === "user" ? "asc" : "desc";
       }
 
       const matchKey = `${sortColumn}_${sortDirection}`;
@@ -514,23 +559,26 @@
     }
 
     function updateSortIcons() {
-      const columns = ['user', 'kills', 'deaths', 'kd', 'victories', 'defeats', 'rounds', 'winRate', 'suicides', 'level'];
+      const columns = ["user", "kills", "deaths", "kd", "victories", "defeats", "rounds", "winRate", "suicides", "level"];
       columns.forEach(c => {
         const icon = document.getElementById(`icon_${c}`);
         if (!icon) return;
         if (!isOriginalOrder && sortColumn === c) {
-          icon.className = `fa-solid ${sortDirection === 'desc' ? 'fa-arrow-down-wide-short' : 'fa-arrow-up-wide-short'} text-[10px] text-red-400 ml-1`;
+          icon.className = `fa-solid ${sortDirection === "desc" ? "fa-arrow-down-wide-short" : "fa-arrow-up-wide-short"} text-[10px] text-red-400 ml-1`;
         } else {
           icon.className = "fa-solid fa-sort text-[9px] opacity-30 ml-1";
         }
       });
     }
 
-    function buildParsedRow(originalIndex, username, data) {
-      let rowData = {
+    function buildParsedRow(originalIndex, username, outcome) {
+      const data = outcome?.data || null;
+      const rowData = {
         originalIndex,
         user: username,
         found: false,
+        status: outcome?.status || "not_found",
+        errorMsg: outcome?.errorMsg || "",
         kills: 0,
         deaths: 0,
         victories: 0,
@@ -544,6 +592,7 @@
 
       if (data && (data.kills !== undefined || data.deaths !== undefined || data.victories !== undefined)) {
         rowData.found = true;
+        rowData.status = "found";
         rowData.kills = cleanNum(data.kills);
         rowData.deaths = cleanNum(data.deaths);
         rowData.victories = cleanNum(data.victories);
@@ -572,27 +621,27 @@
       updateRetryAllButton();
 
       if (!validList.length) {
-        tableBody.innerHTML = `<tr><td id="empty_row_text" colspan="11" class="p-5 text-center text-slate-500 font-sans">${t.no_data}</td></tr>`;
+        tableBody.innerHTML = `<tr><td id="empty_row_text" colspan="11" class="p-5 text-center text-slate-500 font-sans">${escapeHtml(t.no_data)}</td></tr>`;
         return;
       }
 
-      let displayList = [...validList];
+      const displayList = [...validList];
 
       displayList.sort((a, b) => {
         if (!isOriginalOrder) {
-          if (a.found && !b.found) return -1;
-          if (!a.found && b.found) return 1;
+          const rank = r => (r.status === "found" ? 2 : r.status === "error" ? 1 : 0);
+          if (rank(a) !== rank(b)) return rank(b) - rank(a);
 
           let valA = a[sortColumn];
           let valB = b[sortColumn];
 
-          if (sortColumn === 'user') {
-            return sortDirection === 'asc'
+          if (sortColumn === "user") {
+            return sortDirection === "asc"
               ? String(valA).localeCompare(String(valB))
               : String(valB).localeCompare(String(valA));
           }
 
-          if (sortColumn === 'kd' || sortColumn === 'winRate') {
+          if (sortColumn === "kd" || sortColumn === "winRate") {
             valA = parseFloat(valA) || 0;
             valB = parseFloat(valB) || 0;
           } else {
@@ -600,10 +649,9 @@
             valB = cleanNum(valB);
           }
 
-          return sortDirection === 'desc' ? (valB - valA) : (valA - valB);
-        } else {
-          return a.originalIndex - b.originalIndex;
+          return sortDirection === "desc" ? valB - valA : valA - valB;
         }
+        return a.originalIndex - b.originalIndex;
       });
 
       tableBody.innerHTML = "";
@@ -611,11 +659,12 @@
       displayList.forEach((rowData, idx) => {
         const tr = document.createElement("tr");
         tr.className = "table-row border-b border-slate-800/40";
+        const safeUser = escapeHtml(rowData.user);
 
         if (rowData.found) {
           tr.innerHTML = `
             <td class="p-3 text-slate-500 font-sans">${idx + 1}</td>
-            <td class="p-3 font-semibold text-slate-200">${rowData.user}</td>
+            <td class="p-3 font-semibold text-slate-200">${safeUser}</td>
             <td class="p-3 text-right text-red-400 font-bold">${rowData.kills.toLocaleString()}</td>
             <td class="p-3 text-right text-slate-400">${rowData.deaths.toLocaleString()}</td>
             <td class="p-3 text-right text-yellow-400 font-bold">${rowData.kd}</td>
@@ -627,16 +676,23 @@
             <td class="p-3 text-right text-slate-100 font-sans font-bold">${t.lvl_prefix} ${rowData.level}</td>
           `;
         } else {
+          const isError = rowData.status === "error";
+          const badgeClass = isError
+            ? "bg-amber-950/70 border border-amber-700/80 text-amber-400"
+            : "bg-rose-950/70 border border-rose-800/80 text-rose-500";
+          const badgeText = isError ? t.fetch_error : t.not_found;
+          const titleAttr = rowData.errorMsg ? `title="${escapeHtml(rowData.errorMsg)}"` : "";
+
           tr.innerHTML = `
             <td class="p-3 text-slate-500 font-sans">${idx + 1}</td>
             <td class="p-3 font-semibold text-slate-400 flex items-center gap-2">
-              <span>${rowData.user}</span>
-              <button onclick="retrySingleAccount('${rowData.user.replace(/'/g, "\\'")}')" title="Retry" class="retry-btn text-slate-500 hover:text-red-400 text-xs p-1">
+              <span>${safeUser}</span>
+              <button onclick="retrySingleAccount(${rowData.originalIndex})" title="${escapeHtml(t.retry_title)}" class="retry-btn text-slate-500 hover:text-red-400 text-xs p-1">
                 <i class="fa-solid fa-arrows-rotate"></i>
               </button>
             </td>
-            <td colspan="8" class="p-3 text-center text-xs text-rose-500 font-sans font-medium">
-              <span class="bg-rose-950/70 border border-rose-800/80 px-2.5 py-0.5 rounded text-[11px] font-bold tracking-wide">${t.not_found}</span>
+            <td colspan="8" class="p-3 text-center text-xs font-sans font-medium">
+              <span ${titleAttr} class="${badgeClass} px-2.5 py-0.5 rounded text-[11px] font-bold tracking-wide cursor-help">${escapeHtml(badgeText)}</span>
             </td>
             <td class="p-3 text-right text-slate-600 font-sans">-</td>
           `;
@@ -647,7 +703,7 @@
     }
 
     function updateCards() {
-      let totals = { kills: 0, deaths: 0, victories: 0, defeats: 0, rounds: 0, suicides: 0 };
+      const totals = { kills: 0, deaths: 0, victories: 0, defeats: 0, rounds: 0, suicides: 0 };
 
       parsedResults.forEach(r => {
         if (r && r.found) {
@@ -671,21 +727,28 @@
       document.getElementById("overallKD").innerText = totals.deaths > 0 ? (totals.kills / totals.deaths).toFixed(2) : String(totals.kills);
     }
 
-    async function retrySingleAccount(username) {
+    async function retrySingleAccount(originalIndex) {
       const t = translations[currentLang];
+      const row = parsedResults[originalIndex];
+      if (!row) return;
+
       const statusText = document.getElementById("statusText");
-      statusText.innerText = `${t.retrying}: ${username}...`;
+      statusText.innerText = `${t.retrying}: ${row.user}...`;
 
-      const data = await fetchAccountDirect(username);
+      const outcome = await fetchAccountDirect(row.user, true);
+      const updatedRow = buildParsedRow(originalIndex, row.user, outcome);
+      parsedResults[originalIndex] = updatedRow;
 
-      const index = parsedResults.findIndex(r => r && r.user === username);
-      if (index !== -1) {
-        const updatedRow = buildParsedRow(parsedResults[index].originalIndex, username, data);
-        parsedResults[index] = updatedRow;
-        statusText.innerText = updatedRow.found ? `${t.updated} ${username}!` : `${username} ${t.still_not_found}`;
-        updateCards();
-        renderTable();
+      if (updatedRow.found) {
+        statusText.innerText = `${t.updated} ${row.user}!`;
+      } else if (updatedRow.status === "error") {
+        statusText.innerText = `${row.user}: ${t.error_word} (${updatedRow.errorMsg})`;
+      } else {
+        statusText.innerText = `${row.user} ${t.still_not_found}`;
       }
+
+      updateCards();
+      renderTable();
     }
 
     async function runBatched(items, batchSize, worker) {
@@ -693,7 +756,7 @@
         const batch = items.slice(i, i + batchSize);
         await Promise.all(batch.map(worker));
         if (i + batchSize < items.length) {
-          await new Promise(r => setTimeout(r, 150));
+          await new Promise(r => setTimeout(r, BATCH_DELAY_MS));
         }
       }
     }
@@ -716,20 +779,22 @@
       progressBar.style.width = "0%";
 
       let done = 0;
-      await runBatched(missingIndices, 4, async (idx) => {
-        const row = parsedResults[idx];
-        statusText.innerText = `${t.retrying_missing} (${done + 1}/${missingIndices.length}): ${row.user}...`;
-        const data = await fetchAccountDirect(row.user);
-        parsedResults[idx] = buildParsedRow(row.originalIndex, row.user, data);
-        done++;
-        progressBar.style.width = `${Math.round((done / missingIndices.length) * 100)}%`;
-        updateCards();
-        renderTable();
-      });
-
-      statusText.innerText = t.retry_completed;
-      fetchBtn.disabled = false;
-      retryAllBtn.disabled = false;
+      try {
+        await runBatched(missingIndices, BATCH_SIZE, async (idx) => {
+          const row = parsedResults[idx];
+          const outcome = await fetchAccountDirect(row.user, true);
+          parsedResults[idx] = buildParsedRow(row.originalIndex, row.user, outcome);
+          done++;
+          statusText.innerText = `${t.retrying_missing} (${done}/${missingIndices.length}): ${row.user}`;
+          progressBar.style.width = `${Math.round((done / missingIndices.length) * 100)}%`;
+          updateCards();
+          renderTable();
+        });
+        statusText.innerText = formatSummaryCounts(t.retry_completed);
+      } finally {
+        fetchBtn.disabled = false;
+        retryAllBtn.disabled = false;
+      }
     }
 
     async function startAggregation() {
@@ -755,19 +820,22 @@
       renderTable();
 
       let done = 0;
-      await runBatched(usernames.map((user, idx) => ({ user, idx })), 4, async ({ user, idx }) => {
-        statusText.innerText = `${t.querying} (${done + 1}/${usernames.length}): ${user}...`;
-        const data = await fetchAccountDirect(user);
-        parsedResults[idx] = buildParsedRow(idx, user, data);
-        done++;
-        progressBar.style.width = `${Math.round((done / usernames.length) * 100)}%`;
-        updateCards();
-        renderTable();
-      });
-
-      statusText.innerText = t.completed;
-      fetchBtn.disabled = false;
-      retryAllBtn.disabled = false;
+      statusText.innerText = `${t.querying} (0/${usernames.length})...`;
+      try {
+        await runBatched(usernames.map((user, idx) => ({ user, idx })), BATCH_SIZE, async ({ user, idx }) => {
+          const outcome = await fetchAccountDirect(user, false);
+          parsedResults[idx] = buildParsedRow(idx, user, outcome);
+          done++;
+          statusText.innerText = `${t.querying} (${done}/${usernames.length}): ${user}`;
+          progressBar.style.width = `${Math.round((done / usernames.length) * 100)}%`;
+          updateCards();
+          renderTable();
+        });
+        statusText.innerText = formatSummaryCounts(t.completed);
+      } finally {
+        fetchBtn.disabled = false;
+        retryAllBtn.disabled = false;
+      }
     }
 
     function exportCSV() {
@@ -781,7 +849,7 @@
       const headers = ["Player", "Found", "Kills", "Deaths", "K/D", "Victories", "Defeats", "Rounds", "Win %", "Suicides", "Level"];
       const rows = valid.map(r => [
         `"${String(r.user).replace(/"/g, '""')}"`,
-        r.found ? "Yes" : "No",
+        r.found ? "Yes" : r.status === "error" ? "Error" : "No",
         r.kills, r.deaths, r.kd, r.victories, r.defeats, r.rounds, r.winRate, r.suicides, r.level
       ].join(","));
 
